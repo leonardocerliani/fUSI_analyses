@@ -384,4 +384,4 @@ grid on;
 
 
 ## Importing the results into python
-The `peristimulus_mat_to_py.html` gives all the instructions.
+The `peristimulus_mat_to_py.html` gives all the instructions. I strongly advise to look at the html page before (or in alternative) to the ipynb.
