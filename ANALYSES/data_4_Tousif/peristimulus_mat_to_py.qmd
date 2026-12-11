@@ -1,0 +1,304 @@
+---
+title: "How to import a matlab data structure with fusi data"
+format:
+  html:
+    theme: cerulean
+    toc: true
+    code-fold: show
+    embed-resources: true
+jupyter: python3
+---
+
+## Load libraries
+
+```{python}
+import os
+from pathlib import Path
+import warnings
+
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import plotly.express as px
+import nbformat
+from itables import show
+
+
+import matio
+```
+
+## Importing the mat file
+
+There are several ways to import a mat file into python. Recently the library \[mat-io\](<https://pypi.org/project/mat-io/>) has the handy properties of being able to import also matlab tables without issues.
+
+The following cell is just some handy functions to convert the imported mat to a python dict, and a class to display the tree.
+
+```{python}
+#| code-fold: true
+
+import numpy as np
+import pandas as pd
+
+def matio_to_dict(x, squeeze_str=True):
+    """Recursively convert a mat-io result into dicts, lists and arrays."""
+    if isinstance(x, np.ndarray) and x.dtype.names:            # struct
+        if x.size == 1:
+            return {n: matio_to_dict(x[n].flat[0], squeeze_str) for n in x.dtype.names}
+        flat = x.ravel()                                         # struct array -> list of dicts
+        return [matio_to_dict(flat[i:i + 1], squeeze_str) for i in range(flat.size)]
+    if isinstance(x, np.ndarray) and x.dtype == object:         # cell array -> list
+        return [matio_to_dict(i, squeeze_str) for i in x.ravel()]
+    if squeeze_str and isinstance(x, np.ndarray) and x.dtype.kind in "US" and x.size == 1:
+        return str(x.item())                                     # 1-element char -> str
+    return x
+
+class _More:
+    def __init__(self, n):
+        self.n = n
+
+_DTYPES = {"f8": "double", "f4": "single", "b1": "logical"}
+
+def _dtype_name(dt):
+    if dt.kind in "US":
+        return "char"
+    if dt.kind == "O":
+        return "cell"
+    return _DTYPES.get(dt.str[1:], dt.name)
+
+def matio_tree(x, name="root", max_items=1, max_str=40, show=True):
+    """Print a MATLAB-style tree of a nested dict/list from matio_to_dict.
+
+    max_items: how many elements of each list to expand (the rest are summarised).
+    """
+    lines = []
+
+    def short(s):
+        s = str(s)
+        return s if len(s) <= max_str else s[: max_str - 1] + "…"
+
+    def leaf(v):
+        """One-line description for leaf values, or None for containers."""
+        if isinstance(v, _More):
+            return f"({v.n} more)"
+        if isinstance(v, str):
+            return repr(short(v))
+        if isinstance(v, pd.DataFrame):
+            cols = short(", ".join(map(str, v.columns)))
+            return f"table [{v.shape[0]} x {v.shape[1]}]  cols: {cols}"
+        if isinstance(v, np.ndarray):
+            if v.size == 1 and v.dtype.kind in "fiub":
+                return f"{v.item():g}" if v.dtype.kind == "f" else str(v.item())
+            return f"[{' x '.join(map(str, v.shape))}] {_dtype_name(v.dtype)}"
+        if isinstance(v, dict):
+            return "struct (empty)" if not v else None
+        if isinstance(v, list):
+            if not v:
+                return "cell {0}"
+            if all(isinstance(i, str) for i in v):
+                return "{" + short(", ".join(repr(i) for i in v)) + f"}}  ({len(v)} strings)"
+            return None
+        return short(repr(v))
+
+    def header(v):
+        if isinstance(v, dict):
+            return f"(struct, {len(v)} fields)"
+        n = len(v)
+        kind = "structs" if all(isinstance(i, dict) for i in v) else "items"
+        return f"(list of {n} {kind})"
+
+    def children(v):
+        if isinstance(v, dict):
+            return list(v.items())
+        kids = [(f"{{{i + 1}}}", v[i]) for i in range(min(len(v), max_items))]
+        if len(v) > max_items:
+            kids.append(("…", _More(len(v) - max_items)))
+        return kids
+
+    def walk(v, prefix):
+        kids = children(v)
+        w = max(len(k) for k, _ in kids)
+        for i, (label, val) in enumerate(kids):
+            last = i == len(kids) - 1
+            conn, ext = ("└── ", "    ") if last else ("├── ", "│   ")
+            d = leaf(val)
+            if d is not None:
+                lines.append(f"{prefix}{conn}{label.ljust(w)} : {d}")
+            else:
+                lines.append(f"{prefix}{conn}{label} {header(val)}")
+                walk(val, prefix + ext)
+
+    d = leaf(x)
+    lines.append(f"{name} : {d}" if d is not None else f"{name} {header(x)}")
+    if d is None:
+        walk(x, "")
+    out = "\n".join(lines)
+    if show:
+        print(out)
+        return None
+    return out
+
+```
+
+```{python}
+
+mat_path = Path(os.getcwd()) / "SO_peristimulus_dataset.mat"
+
+# Convert to python dict
+SO = matio_to_dict(matio.load_from_mat(mat_path)["SO_peristimulus"])
+
+# Inspect the tree
+matio_tree(SO, "SO", max_items=1)
+```
+
+Now all the values and arrays can be accessed in python as a name/value pairs in a python dict.
+
+```{python}
+print(SO["sessions"][0]["periSignal"][0]["condName"])
+print(SO["sessions"][0]["periSignal"][0]["signal"].shape)
+print(SO["sessions"][0]["periSignal"][0]["nTrials"][0])
+print(SO["sessions"][0]["periSignal"][0]["trialOnsets"].shape)
+```
+
+## Mean across sessions
+
+Here's just an example of a possible analysis.
+
+- calculate the average signal across all trials for each session for each allen ROI
+- then calculate the corresponding correlation matrix showing the correlation of the average signal across trials between each and each other allen ROI
+- finally, calculate the mean matrix across sessions
+- the final outcome will be two matrices, one for shockCTL and the other for shockOBS
+
+Helper functions
+```{python}
+#| code-fold: true
+
+def condition_corr_matrices(SO, conds=("shockCTL", "shockOBS"), fisher=False):
+    """For each condition: per session, average the signal over trials, correlate
+    every ROI with every other ROI across the PSTH time points, then average the
+    correlation matrices across sessions.
+
+    Returns (mean_matrices, per_session): dicts keyed by condition, with
+    DataFrames (ROI x ROI, labelled with atlasInfo.acr) and arrays (sessions, ROI, ROI).
+    """
+    acr = list(SO["metadata"]["atlasInfo"]["acr"])
+    out, per_session = {}, {}
+    for cond in conds:
+        mats = []
+        for sess in SO["sessions"]:
+            ps = next((p for p in sess["periSignal"] if p["condName"] == cond), None)
+            if ps is None:
+                print(f"{sess['subjectID']}: no '{cond}', skipped")
+                continue
+            n = int(np.squeeze(ps["nTrials"]))
+            sig = np.asarray(ps["signal"], dtype=float)[:, :, :n]     # (ROI, time, trials)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                avg = np.nanmean(sig, axis=2)                          # (ROI, time)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                mats.append(np.corrcoef(avg))                          # (ROI, ROI)
+        stack = np.stack(mats)                                         # (sessions, ROI, ROI)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            if fisher:                                                 # optional: average in z-space
+                z = np.arctanh(np.clip(stack, -0.999999, 0.999999))
+                mean = np.tanh(np.nanmean(z, axis=0))
+            else:
+                mean = np.nanmean(stack, axis=0)
+        out[cond] = pd.DataFrame(mean, index=acr, columns=acr)
+        per_session[cond] = stack
+    return out, per_session
+
+def roi_valid_mask(df, per_session=None, min_sessions=1):
+    """Boolean array: True for ROIs that have correlation values.
+
+    Without per_session: an ROI is valid if its row in the mean matrix has any value.
+    With per_session (the (sessions, ROI, ROI) array): an ROI is valid if it has
+    finite correlations in at least `min_sessions` sessions.
+    """
+    if per_session is None:
+        return df.notna().any(axis=1).to_numpy()
+    ok = np.isfinite(np.diagonal(per_session, axis1=1, axis2=2))    # (sessions, ROI)
+    return ok.sum(axis=0) >= min_sessions
+
+def drop_empty_rois(df, mask=None):
+    """Keep only the rows and columns of the ROIs in `mask` (default: ROIs with any value)."""
+    if mask is None:
+        mask = roi_valid_mask(df)
+    print(f"kept {mask.sum()} of {len(mask)} ROIs ({(~mask).sum()} dropped)")
+    return df.loc[mask, mask]
+
+
+def plot_corr(df, title, tick_fontsize=2, figsize=(14, 12)):
+    fig, ax = plt.subplots(figsize=figsize)
+    sns.heatmap(df, vmin=-1, vmax=1, cmap="RdBu_r", square=True,
+                xticklabels=True, yticklabels=True,           # show every acr label
+                cbar_kws={"label": "Pearson r", "shrink": 0.6}, ax=ax)
+    ax.tick_params(axis="both", labelsize=tick_fontsize)
+    ax.set_title(title)
+    fig.tight_layout()
+    return fig, ax
+
+def uniquify(labels):
+    """Make labels unique: 'SCi(pl)', 'SCi(pl)' -> 'SCi(pl)', 'SCi(pl)_2'."""
+    seen, out = {}, []
+    for l in labels:
+        seen[l] = seen.get(l, 0) + 1
+        out.append(l if seen[l] == 1 else f"{l}_{seen[l]}")
+    return out
+
+def plot_corr_interactive(df, title, size=800):
+    df = df.copy()
+    df.index = df.columns = uniquify(df.index)
+    fig = px.imshow(df, zmin=-1, zmax=1, color_continuous_scale="RdBu_r",
+                    aspect="equal", labels=dict(color="Pearson r"), title=title)
+    fig.update_xaxes(tickfont_size=8, side="bottom")
+    fig.update_yaxes(tickfont_size=8)
+    fig.update_layout(width=size, height=size)
+    return fig
+
+```
+
+Calculate and show the mean correlation matrices. 
+```{python}
+# calculate the correlation matrices using the helper functions in the cell above
+corr, corr_sessions = condition_corr_matrices(SO, fisher=True)
+
+# plot the whole matrix of 509 regions
+for cond, df in corr.items():
+    plot_corr(df, f"{cond}: mean correlation across {corr_sessions[cond].shape[0]} sessions", figsize=(6, 5))
+plt.show()
+
+# retain only regions which have non-nan correlations in either matrix
+mask = roi_valid_mask(corr["shockCTL"]) & roi_valid_mask(corr["shockOBS"])
+ctl = drop_empty_rois(corr["shockCTL"], mask)
+obs = drop_empty_rois(corr["shockOBS"], mask)
+
+# plot_corr(ctl, "shockCTL")
+# plot_corr(obs, "shockOBS")
+
+plot_corr(obs - ctl, "OBS - CTL", figsize=(6, 5))
+
+```
+
+The labels are very small, so there is also an additional plot using plotly which allows to zoom in the picture
+
+```{python}
+# plot_corr_interactive(ctl, "shockCTL").show()
+# plot_corr_interactive(obs, "shockOBS").show()
+
+plot_corr_interactive(obs-ctl,"OBS - CTL").show()
+```
+
+After zooming in we see that there are substantial differences in the superior colliculus (orienting toward stimuli, hunting prey, freezing, or escaping threats)
+```{python}
+atlas = SO["metadata"]["atlasInfo"]
+
+atlas_df = pd.DataFrame({
+    "acr": atlas["acr"],
+    "name": atlas["name"]
+})
+
+show(atlas_df, pageLength=25, column_filters="header")
+```

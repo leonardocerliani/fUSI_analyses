@@ -18,7 +18,7 @@ SO = load(fullfile(root, 'SO_dataset.mat')).SO;
 % Plot the mean signal (over the entire image) and the onsets
 % for one subject.
 % (I thought it would have been more informative)
-isub = 1
+isub = 2
 plot_fusi_onsets('SO_dataset.mat', isub, 'fUSI_clean');
 
 
@@ -29,8 +29,7 @@ extract_peristimulus_dataset('SO_dataset.mat', ...
     pre_onset_sec, post_offset_sec, 'fUSI_clean');
 
 
-
-%% View the peristimulus time course for on region across subjects
+%% View the peristimulus time course for one region across subjects
 %  NB: not all subjects might have signal in a given ROI.
 
 data = load('SO_peristimulus_dataset.mat');

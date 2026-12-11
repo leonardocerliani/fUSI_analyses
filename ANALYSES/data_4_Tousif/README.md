@@ -1,6 +1,9 @@
-# Peristimulus data preparation for Tousif project
+# Peristimulus data preparation for Harm internship project
 
 _LC 2026-09-29_
+
+- V1 : 2026-12-11 : Updated the README with a description of the procedure and instructions for importing the output .mat into a python dict (see bottom)
+- V1 : 2026-09-29 : Initial version
  
 In the dyads folder `/data06/fUSIEmotionalContagion/Data_analysis` there are data from three experiments related to emotional contagion:
 
@@ -17,6 +20,27 @@ addpath(genpath('/data08/fUSI/fUSI-Analysis/AnalysisFcn'))
 ```
 
 We use as reference the code in `[root]/EmotionContagion/GLMEmotionContagion.m` which in turn uses `[root]/Datapath.m` to load the location where the `ROIprepPDI.mat` has been saved. This dataset has average (likely `mean`) time course for each allen region.
+
+## Pipeline Execution Order
+This shows the order in which the scripts should be run. The final product is a single `[SO/FR/SS]_peristimulus_dataset.mat` with the mean time course for each Allen region for each trial in each session. A sample structure is shown below in the section _Generating the Dataset of Peristimulus Time Courses_.
+
+The `examples.m` script also shows a sample usage, but assumes that the `prepare_dataset_4_extraction.m` has already been run for the relevant condition.
+
+
+1. **`prepare_dataset_4_extraction.m`** *(run cell by cell for `SO`, `FR`, or `SS`)* (**note that this is _not_ a function script, therefore it should be evaluated cell-by-cell!**)
+   * **input:** `Datapath` paths (including `SOcFOS` for `SO`), `atlas.mat`, and per-session `ROIprepPDI.mat` (or `roosROIprepPDI.mat` for `SS`), plus `anatomic.mat` and `Transformation.mat` for `SO`.
+   * **what it does:** Aligns stimulus start/end times to fUSI frame indices, creates per-condition masks and trial onset/offset indices/timestamps, and packages session signals (`[509 x nFrames]`), wheel info, and `atlas.infoRegions` into a paradigm struct.
+   * **output:** Saves `SO_dataset.mat`, `FR_dataset.mat`, or `SS_dataset.mat` in `pwd` *(note: the `SS` section prints `resultPath` at the end while saving to `pwd`)*.
+
+2. **`clean_fusi_dataset.m`** *relies on `hemodynamicResponse.m`)*
+   * **input:** Path to `[paradigm]_dataset.mat` (`SO_dataset.mat`, `FR_dataset.mat`, or `SS_dataset.mat`), with `hemodynamicResponse.m` available on the MATLAB path.
+   * **what it does:** Interpolates wheel speed onto fUSI time, builds HRF-convolved stimulus and wheel predictors, fits an OLS GLM (`\`) strictly on non-stimulus frames (`sum(stim, 2) == 0`) for valid ROIs, reconstructs the running signal across all frames, and subtracts it from raw `fUSI`.
+   * **output:** Updates `[paradigm]_dataset.mat` (`-v7.3`) in place by adding `fUSI_clean` (`[509 x nFrames]`) to each session struct.
+
+3. **`extract_peristimulus_dataset.m`** or **`extract_peristimulus_dataset_percent.m`** *(both define `extract_peristimulus_dataset`; keep only one on the path)*
+   * **input:** `matFilePath`, `preStimSec` (default `5`), `postStimSec` (default `15`), and `signalType` (default `'fUSI_clean'`).
+   * **what it does:** Slices trial-wise peri-stimulus windows (`[509 x nPSTHFrames x nTrials]`) around each condition's `onsetFrames` with `NaN` boundary padding; the `_percent` version also normalizes each trial and ROI to percent signal change relative to the pre-stimulus (`t < 0`) baseline mean.
+   * **output:** Saves `[paradigm]_peristimulus_dataset.mat` containing `metadata` (`timeVec`, `atlasInfo`, window parameters, and units in `_percent`) and per-session `periSignal` structs.
 
 
 ## Understanding data structure and code for model construction
@@ -81,8 +105,7 @@ In order to map the timing of the offset onto a specific fUSI frame, the followi
 
 
 ## Generating Model Predictors in Units of fUSI Frames
-The script `prepare_dataset_4_extraction.m` (not a function, therefore to be evaluated cell by cell) prepares the dataset for easily extracting afterwards (in `extract_peristimulus_dataset[_percent].m`) the peristimulus time course across the three paradigms: SO, FR, SS.
-
+The script `prepare_dataset_4_extraction.m` (**not a function, therefore to be evaluated cell by cell!**) prepares the dataset for easily extracting afterwards (in `extract_peristimulus_dataset[_percent].m`) the peristimulus time course across the three paradigms: SO, FR, SS. 
 
 ### Structure Metadata & Spatial Alignment
 Compared to the raw saved structs, we appended structured metadata including subject/session identifiers (`subjectID`) and original directory paths. Reference information from the Allen Brain Atlas is embedded in `metadata.atlasInfo`: each of the **509 rows** in the `fUSI` and `fUSI_clean` matrices ($509 \times N_{frames}$) corresponds to a specific anatomical region index.
@@ -162,9 +185,9 @@ All this is carried out by:
 
 ```matlab
 % Run vectorized confound regression on dataset
-clean_fusi_data(fullfile(pwd, 'SO_dataset.mat'));
-clean_fusi_data(fullfile(pwd, 'FR_dataset.mat'));
-clean_fusi_data(fullfile(pwd, 'SS_dataset.mat'));
+clean_fusi_dataset(fullfile(pwd, 'SO_dataset.mat'));
+clean_fusi_dataset(fullfile(pwd, 'FR_dataset.mat'));
+clean_fusi_dataset(fullfile(pwd, 'SS_dataset.mat'));
 ```
 
 This creates a new field `[paradigm].sessions{isub}.fUSI_clean` (509-by-nFusiFrames array).
@@ -236,7 +259,7 @@ Not all 509 regions have signal, and we are also most interested only in specifi
 % first argument : the dataset name/path
 % second argument : the index of the condition
 % third argument : show a histogram of the top n regions by mean(max(hrf))
-plot_regional_peak_histogram('SO_peristimulus_dataset.mat',1, 20)
+ex01_plot_regional_peak_histogram('SO_peristimulus_dataset.mat',1, 20)
 ```
 
 ![](./assets/hist_mean_max_hrf.png)
@@ -359,3 +382,6 @@ grid on;
 
 ![](./assets/group_mean_hrf_across_subs.png)
 
+
+## Importing the results into python
+The `peristimulus_mat_to_py.html` gives all the instructions.
